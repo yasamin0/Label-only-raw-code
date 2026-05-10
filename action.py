@@ -24,19 +24,9 @@ import torchvision.models as models
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.tree import DecisionTreeClassifier
+from time import sleep
+import time
 
-class FP32PyTorchClassifier(PyTorchClassifier):
-    def predict(self, x, batch_size=128, **kwargs):
-        x = np.asarray(x, dtype=np.float32)   # <- این خط کلیدی
-        return super().predict(x, batch_size=batch_size, **kwargs)
-
-class Float32Wrapper(nn.Module):
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
-    def forward(self, x):
-        return self.model(x.float())
 
 class Action:
     def __init__(self, args):
@@ -44,14 +34,6 @@ class Action:
         self.args = args
         self.dataset_name = args.dataset_name
         self.load_data()
-
-    def _get_clip_values(self):
-        if self.dataset_name == "mnist":
-            return (-0.4242129624, 2.8214867115)
-        elif self.dataset_name in ["cifar10", "cifar100", "stl10"]:
-            return (0.0, 1.0)
-        else:
-            return (0.0, 1.0)
 
     def load_data(self):
         self.logger.info(f'loading data ({self.dataset_name})')
@@ -159,7 +141,7 @@ class ActionModelTrainScratch(ActionModelTrain):
             save_name_original = save_path + 'original_S' + str(sample_index)
 
             self._train_model(sample_indices, save_name_original, model_type, sample_index, j=-1)
-            #continue
+            continue
             for unlearning_set_index, unlearning_indices in unlearning_set.items():
                 if unlearning_set_index >= 10:
                     break
@@ -223,6 +205,51 @@ class ActionAttack(Action):
     def load_split_record(self):
         self.record_split = self.data_store.load_record_split()
 
+    def _wrap_classifier_for_query_count(self, classifier):
+        original_predict = classifier.predict
+        stats = {
+            'predict_calls': 0,
+            'queried_samples': 0
+        }
+
+        def counted_predict(x, *args, **kwargs):
+            stats['predict_calls'] += 1
+
+            try:
+                stats['queried_samples'] += len(x)
+            except TypeError:
+                stats['queried_samples'] += 1
+
+            return original_predict(x, *args, **kwargs)
+
+        classifier.predict = counted_predict
+        return stats
+
+    def _generate_with_query_time(self, attack, stats, x, tag, name, sample_index, unlearning_index, member_label):
+        calls_before = stats['predict_calls']
+        queries_before = stats['queried_samples']
+
+        start_time = time.perf_counter()
+        adv = attack.generate(x=np.array(x))
+        elapsed_time = time.perf_counter() - start_time
+
+        calls_after = stats['predict_calls']
+        queries_after = stats['queried_samples']
+
+        self.query_time_records.append({
+            'dataset': self.dataset_name,
+            'attack_type': self.args.unlearning_method,
+            'split': name,
+            'sample_index': sample_index,
+            'unlearning_index': unlearning_index,
+            'tag': tag,
+            'member_label': member_label,
+            'predict_calls': calls_after - calls_before,
+            'queried_samples': queries_after - queries_before,
+            'time_seconds': elapsed_time
+        })
+
+        return adv
 
     def obtain_distences(self, distance_type, name):
         import eagerpy as ep
@@ -321,8 +348,8 @@ class ActionAttackScratch(ActionAttack):
         self.test_adv_ex_df = self.obtain_adversarial_example('target')
         torch.save(self.test_adv_ex_df, self.attack_path + self.dataset_name + '/test_adv_ex_df')
 
-        #self.train_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/train_adv_ex_df')
-        #self.test_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/test_adv_ex_df')
+        # self.train_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/train_adv_ex_df')
+        # self.test_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/test_adv_ex_df')
         # self.train_dataset = torch.load(self.attack_path + self.dataset_name + '/attack_train_dataset')
         # self.test_dataset = torch.load(self.attack_path + self.dataset_name + '/attack_test_dataset')
         attack_train_dataset = self.obtain_distences(self.args.distance_type, 'shadow')
@@ -332,6 +359,7 @@ class ActionAttackScratch(ActionAttack):
 
     def obtain_adversarial_example(self, name):
         n = 0
+        self.query_time_records = []
         self.record_split.generate_sample(name)
         adv_ex_df = pd.DataFrame(columns=['original', 'original model', 'unlearning model', 'mem or non-mem'])
         if name == 'target':
@@ -344,20 +372,21 @@ class ActionAttackScratch(ActionAttack):
             sample_set = self.record_split.sample_set[sample_index]
             unlearning_set = sample_set['unlearning_set']
             save_name_original = save_path + 'original_S' + str(sample_index)
-            model_original = Float32Wrapper(torch.load(save_name_original).float().eval())
-
+            model_original = torch.load(save_name_original)
             # model_original = self._determine_model()
             # model_original = nn.DataParallel(model_original)
             # model_original.load_state_dict(torch.load(save_name_original))
 
-            classifier_original = FP32PyTorchClassifier(
-
+            classifier_original = PyTorchClassifier(
                 model=model_original,
-                clip_values=self._get_clip_values(),
+                clip_values=(0, 1),
                 loss=F.cross_entropy,
                 input_shape=self.args.input_shape[self.dataset_name],
                 nb_classes=self.num_classes,
             )
+
+            original_query_stats = self._wrap_classifier_for_query_count(classifier_original)
+
             attack_original = HopSkipJump(classifier=classifier_original, targeted=False, max_iter=50, max_eval=10000)
             for unlearning_set_index, unlearning_indices in unlearning_set.items():
                 if n % 5 == 0:
@@ -366,37 +395,54 @@ class ActionAttackScratch(ActionAttack):
                 self.logger.debug('obtain adversarial example for shadow model: sample set %s | unlearning set %s | '
                                   'unlearning' % (sample_index, unlearning_set_index))
                 save_name_unlearning = save_path + 'unlearning_S' + str(sample_index) + '_' + str(unlearning_set_index)
-                model_unlearning = Float32Wrapper(torch.load(save_name_unlearning).float().eval())
-
+                model_unlearning = torch.load(save_name_unlearning)
                 # model_unlearning = self._determine_model()
                 # model_unlearning = nn.DataParallel(model_unlearning)
                 # model_unlearning.load_state_dict(torch.load(save_name_unlearning))
 
-                classifier_unlearning = FP32PyTorchClassifier(
-
+                classifier_unlearning = PyTorchClassifier(
                     model=model_unlearning,
-                    clip_values=self._get_clip_values(),
+                    clip_values=(0, 1),
                     loss=F.cross_entropy,
                     input_shape=self.args.input_shape[self.dataset_name],
                     nb_classes=self.num_classes,
                 )
+
+                unlearning_query_stats = self._wrap_classifier_for_query_count(classifier_unlearning)
+
                 test_pos_case, _ = self._generate_test_case(unlearning_indices)
-                attack_unlearning = HopSkipJump(classifier=classifier_unlearning, targeted=False, max_iter=50, max_eval=10000)
+                attack_unlearning = HopSkipJump(classifier=classifier_unlearning, targeted=False, max_iter=50,
+                                                max_eval=10000)
+                adv_after_pos = self._generate_with_query_time(
+                    attack_unlearning, unlearning_query_stats, test_pos_case,
+                    'pos_unlearning_model', name, sample_index, unlearning_set_index, 1
+                )
 
-                x_pos = test_pos_case.detach().cpu().numpy().astype(np.float32)
+                adv_before_pos = self._generate_with_query_time(
+                    attack_original, original_query_stats, test_pos_case,
+                    'pos_original_model', name, sample_index, unlearning_set_index, 1
+                )
+                for i in range(adv_before_pos.shape[0]):
+                    adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_pos_case), adv_before_pos, adv_after_pos, 1]
 
-                adv_after_pos  = attack_unlearning.generate(x=x_pos)
-                adv_before_pos = attack_original.generate(x=x_pos)
-                adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_pos_case), adv_before_pos, adv_after_pos, 1]
+                neg_index = np.random.choice(self.record_split.negative_indices, size=unlearning_indices.size)
+                test_neg_case, _ = self._generate_test_case(neg_index)  # 未unlearning sample, negative sample
+                adv_after_neg = self._generate_with_query_time(
+                    attack_unlearning, unlearning_query_stats, test_neg_case,
+                    'neg_unlearning_model', name, sample_index, unlearning_set_index, 0
+                )
 
-                neg_index = np.random.choice(self.record_split.negative_indices, size=1, replace=False)
-                test_neg_case, _ = self._generate_test_case(neg_index)
+                adv_before_neg = self._generate_with_query_time(
+                    attack_original, original_query_stats, test_neg_case,
+                    'neg_original_model', name, sample_index, unlearning_set_index, 0
+                )
+                for i in range(adv_before_neg.shape[0]):
+                    adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_pos_case), adv_before_neg, adv_after_neg, 0]
+                pass
 
-                x_neg = test_neg_case.detach().cpu().numpy().astype(np.float32)
-
-                adv_after_neg  = attack_unlearning.generate(x=x_neg)
-                adv_before_neg = attack_original.generate(x=x_neg)
-                adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_neg_case), adv_before_neg, adv_after_neg, 0]
+        query_time_df = pd.DataFrame(self.query_time_records)
+        torch.save(query_time_df, self.attack_path + self.dataset_name + '/' + name + '_query_time_df')
+        query_time_df.to_csv(self.attack_path + self.dataset_name + '/' + name + '_query_time.csv', index=False)
 
         return adv_ex_df
 
@@ -410,8 +456,8 @@ class ActionAttackSisa(ActionAttack):
         self.test_adv_ex_df = self.obtain_adversarial_example('target')
         torch.save(self.test_adv_ex_df, self.attack_path + self.dataset_name + '/sisa_test_adv_ex_df')
         # exit(0)
-        #self.train_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/sisa_train_adv_ex_df')
-        #self.test_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/sisa_test_adv_ex_df')
+        # self.train_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/sisa_train_adv_ex_df')
+        # self.test_adv_ex_df = torch.load(self.attack_path + self.dataset_name + '/sisa_test_adv_ex_df')
         # self.train_dataset = torch.load(self.attack_path + self.dataset_name + '/attack_train_dataset')
         # self.test_dataset = torch.load(self.attack_path + self.dataset_name + '/attack_test_dataset')
 
@@ -419,6 +465,7 @@ class ActionAttackSisa(ActionAttack):
 
     def obtain_adversarial_example(self, name):
         n = 0
+        self.query_time_records = []
         self.record_split.generate_sample(name)
         adv_ex_df = pd.DataFrame(columns=['original', 'original model', 'unlearning model', 'mem or non-mem'])
         if name == 'target':
@@ -444,19 +491,21 @@ class ActionAttackSisa(ActionAttack):
             }
             for shard_index in range(num_shard):
                 save_name = save_path + "original_S%s_M%s" % (sample_index, shard_index)
-                original_models.append(torch.load(save_name).float().eval())
+                original_models.append(torch.load(save_name))
 
-            original_model = Float32Wrapper(FusedModel(original_models, dim[self.args.dataset_name])).eval()
+            original_model = FusedModel(original_models, dim[self.args.dataset_name])
+            original_model.eval()
 
-
-            classifier_original = FP32PyTorchClassifier(
-
+            classifier_original = PyTorchClassifier(
                 model=original_model,
-                clip_values=self._get_clip_values(),
+                clip_values=(0, 1),
                 loss=F.cross_entropy,
                 input_shape=self.args.input_shape[self.dataset_name],
                 nb_classes=self.num_classes,
             )
+
+            original_query_stats = self._wrap_classifier_for_query_count(classifier_original)
+
             attack_original = HopSkipJump(classifier=classifier_original, targeted=False, max_iter=50, max_eval=10000)
 
             for unlearning_set_index, unlearning_index in enumerate(unlearning_indices):
@@ -466,40 +515,50 @@ class ActionAttackSisa(ActionAttack):
                 n += 1
                 unlearning_shard_index = unlearning_shard_mapping[unlearning_index]
                 shard_save_name = save_path + "unlearning_S%s_M%s_%s" % (sample_index, unlearning_shard_index, unlearning_index)
-                shard_model = torch.load(shard_save_name).float().eval()
-
+                shard_model = torch.load(shard_save_name)
                 unlearning_model = FusedModel(original_models, dim[self.args.dataset_name])
                 unlearning_model.shard(unlearning_shard_index, shard_model)
-                unlearning_model = Float32Wrapper(unlearning_model).eval()
-
-                classifier_unlearning = FP32PyTorchClassifier(
-
+                unlearning_model.eval()
+                classifier_unlearning = PyTorchClassifier(
                     model=unlearning_model,
-                    clip_values=self._get_clip_values(),
+                    clip_values=(0, 1),
                     loss=F.cross_entropy,
                     input_shape=self.args.input_shape[self.dataset_name],
                     nb_classes=self.num_classes,
                 )
+
+                unlearning_query_stats = self._wrap_classifier_for_query_count(classifier_unlearning)
+
                 attack_unlearning = HopSkipJump(classifier=classifier_unlearning, targeted=False, max_iter=50, max_eval=10000)
-                
-
-                # --- POS (member) ---
                 test_pos_case, _ = self._generate_test_case(unlearning_index)
+                adv_after_pos = self._generate_with_query_time(
+                    attack_unlearning, unlearning_query_stats, test_pos_case,
+                    'pos_unlearning_model', name, sample_index, unlearning_set_index, 1
+                )
 
-                # Torch -> numpy float32
-                x_pos = test_pos_case.detach().cpu().numpy().astype(np.float32)
-                adv_after_pos  = attack_unlearning.generate(x=x_pos)
-                adv_before_pos = attack_original.generate(x=x_pos)
-                adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_pos_case), adv_before_pos, adv_after_pos, 1]
+                adv_before_pos = self._generate_with_query_time(
+                    attack_original, original_query_stats, test_pos_case,
+                    'pos_original_model', name, sample_index, unlearning_set_index, 1
+                )
+                for i in range(adv_before_pos.shape[0]):
+                    adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_pos_case), adv_before_pos, adv_after_pos, 1]
+                neg_indices = np.random.choice(self.record_split.negative_indices, unlearning_indices.size,
+                                               replace=False)
+                test_neg_case, _ = self._generate_test_case(neg_indices)  # 未unlearning sample, negative sample
+                adv_after_neg = self._generate_with_query_time(
+                    attack_unlearning, unlearning_query_stats, test_neg_case,
+                    'neg_unlearning_model', name, sample_index, unlearning_set_index, 0
+                )
 
-                # --- NEG (non-member) ---
-                neg_index = np.random.choice(self.record_split.negative_indices, size=1, replace=False)
-                test_neg_case, _ = self._generate_test_case(neg_index)
-
-                x_neg = test_neg_case.detach().cpu().numpy().astype(np.float32)
-                adv_after_neg  = attack_unlearning.generate(x=x_neg)
-                adv_before_neg = attack_original.generate(x=x_neg)
-                adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_neg_case), adv_before_neg, adv_after_neg, 0]
-
+                adv_before_neg = self._generate_with_query_time(
+                    attack_original, original_query_stats, test_neg_case,
+                    'neg_original_model', name, sample_index, unlearning_set_index, 0
+                )
+                for i in range(adv_before_neg.shape[0]):
+                    adv_ex_df.loc[len(adv_ex_df)] = [np.array(test_pos_case), adv_before_neg, adv_after_neg, 0]
+                pass
+        query_time_df = pd.DataFrame(self.query_time_records)
+        torch.save(query_time_df, self.attack_path + self.dataset_name + '/sisa_' + name + '_query_time_df')
+        query_time_df.to_csv(self.attack_path + self.dataset_name + '/sisa_' + name + '_query_time.csv', index=False)
         return adv_ex_df
 
